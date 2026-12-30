@@ -66,7 +66,7 @@ SUMMARY_INSTRUCTIONS = """
 """
 
 class Chat():
-    """A Streamlit-based chat interface powered by OpenAI's Responses API."""
+    """A Streamlit-based chat interface using Responses or text-only Chat Completions."""
     def __init__(
         self,
         api_key: Optional[str] = None,
@@ -88,6 +88,7 @@ class Chat():
         allow_file_search: Optional[bool] = True,
         allow_web_search: Optional[bool] = True,
         allow_image_generation: Optional[bool] = True,
+        chat_completions: bool = False,
     ) -> None:
         """
         Initializes a Chat instance.
@@ -111,8 +112,16 @@ class Chat():
             allow_code_interpreter (bool): Whether to allow code interpreter functionality (default: True).
             allow_file_search (bool): Whether to allow file search functionality (default: True).
             allow_web_search (bool): Whether to allow web search functionality (default: True).
+            chat_completions (bool): Use streaming text chat without hosted tools or files.
             allow_image_generation (bool): Whether to allow image generation functionality (default: True).
         """
+        self.chat_completions = chat_completions
+        if chat_completions:
+            if uploaded_files or vector_store_ids or functions or mcps:
+                raise ValueError("Chat Completions mode supports text only, without files or tools.")
+            accept_file = False
+            allow_code_interpreter = allow_file_search = False
+            allow_web_search = allow_image_generation = False
         self.api_key = os.getenv("OPENAI_API_KEY") if api_key is None else api_key
         self.model = model
         self.instructions = "" if instructions is None else instructions
@@ -208,6 +217,13 @@ class Chat():
 
     def summarize(self) -> None:
         """Update the chat summary."""
+        if self.chat_completions:
+            # A compatible server may only expose the selected model.
+            for section in self._sections:
+                if section.role == "user" and section.blocks:
+                    self.summary = section.blocks[0].content.partition("\n")[0] or "New Chat"
+                    break
+            return
         sections = []
         for section in self._sections:
             s = {"role": section.role, "blocks": []}
@@ -275,6 +291,7 @@ class Chat():
                 "allow_file_search": self.allow_file_search,
                 "allow_web_search": self.allow_web_search,
                 "allow_image_generation": self.allow_image_generation,
+                "chat_completions": self.chat_completions,
                 "sections": sections,
             }
             with open(f"{t}/data.json", "w") as f:
@@ -314,6 +331,7 @@ class Chat():
                 allow_file_search=data["allow_file_search"],
                 allow_web_search=data["allow_web_search"],
                 allow_image_generation=data["allow_image_generation"],
+                chat_completions=data.get("chat_completions", False),
             )
             for section in data["sections"]:
                 chat.add_section(section["role"], blocks=[])
@@ -337,11 +355,41 @@ class Chat():
                             filename=block["filename"],
                             file_id=block["file_id"]
                         ))
-            chat._input.append({"role": "developer", "content": CHAT_HISTORY_INSTRUCTIONS})
+            if not chat.chat_completions:
+                chat._input.append({"role": "developer", "content": CHAT_HISTORY_INSTRUCTIONS})
         return chat
+
+    def _respond_text(self, prompt: str) -> None:
+        """Keep completed turns locally since Chat Completions has no response ID."""
+        messages = []
+        if self.instructions:
+            messages.append({"role": "system", "content": self.instructions})
+        user = {"role": "user", "content": prompt}
+        stream = self._client.chat.completions.create(
+            model=self.model, temperature=self.temperature,
+            messages=[*messages, *self._input, user], stream=True,
+        )
+        try:
+            section = self.create_section("assistant")
+            for chunk in stream:
+                if not chunk.choices:
+                    continue
+                text = chunk.choices[0].delta.content
+                if text:
+                    section.update_and_stream("text", text)
+        finally:
+            close = getattr(stream, "close", None)
+            if callable(close):
+                close()
+        if section.empty:
+            raise RuntimeError("The chat server returned no text.")
+        self._sections.append(section)
+        self._input.extend([user, {"role": "assistant", "content": section.last_block.content}])
 
     def respond(self, prompt) -> None:
         """Sends the user prompt to the assistant and streams the response."""
+        if self.chat_completions:
+            return self._respond_text(prompt)
         self._input.append({"role": "user", "content": prompt})
         self.add_section("assistant")
         if self.allow_code_interpreter:
@@ -504,6 +552,8 @@ class Chat():
 
     def handle_files(self, uploaded_files) -> None:
         """Handles uploaded files."""
+        if self.chat_completions and uploaded_files:
+            raise ValueError("Chat Completions mode does not support uploads.")
         if uploaded_files is None:
             return
         else:
@@ -626,6 +676,8 @@ class Chat():
         
     def track(self, uploaded_file) -> None:
         """Tracks a file uploaded by the user."""
+        if self.chat_completions:
+            raise ValueError("Chat Completions mode does not support uploads.")
         self._tracked_files.append(
             self.TrackedFile(self, uploaded_file)
         )
