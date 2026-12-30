@@ -84,6 +84,25 @@ Run the app:
 $ streamlit run app.py
 ```
 
+## Text-only Chat Completions
+
+If your server supports streaming `/chat/completions` but has no Containers
+or Responses API, set `OPENAI_BASE_URL` to its trusted API root (for example
+`http://localhost:8000/v1`). Use a separate `OPENAI_API_KEY` for this server,
+or a nonempty placeholder for a local server without authentication. Replace
+the constructor in the example above with:
+
+```python
+st.session_state.chat = streamlit_openai.Chat(
+    model="your-served-model", chat_completions=True
+)
+```
+
+This mode sends the conversation with each turn, disables hosted tools and
+uploads, and uses the first user message as a local title. It does not request
+token counts. The default continues to use Responses. Restore the matching
+endpoint and key before switching back.
+
 # Schematic Diagram
 
 The diagram below illustrates the `Section` and `Block` classes used
